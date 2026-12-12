@@ -5,6 +5,10 @@ from utils.logger import setup_logger
 
 logger = setup_logger("bottom_top_detector")
 
+# 🔧 القرب من القمة/القاع = داخل 10% من مدى آخر 20 شمعة (قبل: 2% من السعر = دايما صحيح)
+EXTREME_ZONE_PCT = 0.10
+
+
 class BottomTopDetector:
     def __init__(self):
         self.price_history = []
@@ -16,9 +20,11 @@ class BottomTopDetector:
         reasons = []
 
         recent_lows = df['low'].tail(lookback)
+        recent_highs = df['high'].tail(lookback)
         current_low = df['low'].iloc[-1]
         min_low = recent_lows.min()
-        if current_low <= min_low * 1.02:
+        price_range = recent_highs.max() - min_low
+        if price_range > 0 and (current_low - min_low) <= price_range * EXTREME_ZONE_PCT:
             bottom_score += 30
             reasons.append(f"السعر قريب من أدنى قاع ({lookback} شمعة)")
 
@@ -42,7 +48,6 @@ class BottomTopDetector:
             bottom_score += 20
             reasons.append(f"السعر تحت المتوسط بـ {abs(sma_distance)*100:.1f}%")
 
-        # 📈 فلتر الترند (EMA 20/50/200) — بحال الإستراتيجية: نفضلو الشراء فترند صاعد
         trend = self.indicators.trend_direction(df)
         if trend["direction"] == "up":
             bonus = 20 if trend["strength"] == "strong" else 10
@@ -52,7 +57,6 @@ class BottomTopDetector:
             bottom_score -= 15
             reasons.append("⚠️ الترند هابط (EMA) — إشارة الشراء أضعف")
 
-        # ⚡ زخم RSI 40-60 بلا تشبع (بحال الإستراتيجية)
         if self.indicators.rsi_momentum_ok(df, "up"):
             bottom_score += 15
             reasons.append("RSI فمنطقة 40-60 ويتجه للأعلى (زخم صحي)")
@@ -73,9 +77,11 @@ class BottomTopDetector:
         reasons = []
 
         recent_highs = df['high'].tail(lookback)
+        recent_lows = df['low'].tail(lookback)
         current_high = df['high'].iloc[-1]
         max_high = recent_highs.max()
-        if current_high >= max_high * 0.98:
+        price_range = max_high - recent_lows.min()
+        if price_range > 0 and (max_high - current_high) <= price_range * EXTREME_ZONE_PCT:
             top_score += 30
             reasons.append(f"السعر قريب من أعلى قمة ({lookback} شمعة)")
 
@@ -100,7 +106,6 @@ class BottomTopDetector:
             top_score += 20
             reasons.append(f"السعر فوق المتوسط بـ {sma_distance*100:.1f}%")
 
-        # 📈 فلتر الترند (EMA 20/50/200) — بحال الإستراتيجية: نفضلو البيع فترند هابط
         trend = self.indicators.trend_direction(df)
         if trend["direction"] == "down":
             bonus = 20 if trend["strength"] == "strong" else 10
@@ -110,7 +115,6 @@ class BottomTopDetector:
             top_score -= 15
             reasons.append("⚠️ الترند صاعد (EMA) — إشارة البيع أضعف")
 
-        # ⚡ زخم RSI 40-60 بلا تشبع (بحال الإستراتيجية)
         if self.indicators.rsi_momentum_ok(df, "down"):
             top_score += 15
             reasons.append("RSI فمنطقة 40-60 ويتجه للأسفل (زخم صحي)")
@@ -123,5 +127,4 @@ class BottomTopDetector:
             'score': top_score,
             'reasons': reasons,
             'confidence': min(max(top_score, 0) / 100, 1.0),
-            }
-        
+        }
