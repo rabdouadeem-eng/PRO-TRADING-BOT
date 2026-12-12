@@ -339,7 +339,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
             signal, confidence, reasons = "buy", bottom["confidence"], bottom["reasons"]
         elif top_ok:
             signal, confidence, reasons = "sell", top["confidence"], top["reasons"]
-        elif ai_pred["confidence"] >= CONFIDENCE_THRESHOLD:
+                elif AI_SIGNALS_ENABLED and ai_pred["confidence"] >= CONFIDENCE_THRESHOLD:
             signal, confidence, reasons = ai_pred["signal"], ai_pred["confidence"], ["تنبؤ نموذج AI"]
         else:
             signal, confidence, reasons = "hold", max(bottom["confidence"], top["confidence"]), []
