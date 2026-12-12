@@ -332,7 +332,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         bottom_ok = bottom["is_bottom"] and bottom["confidence"] >= CONFIDENCE_THRESHOLD
         top_ok = top["is_top"] and top["confidence"] >= CONFIDENCE_THRESHOLD
 
-                      if bottom_ok and top_ok:
+       if bottom_ok and top_ok:
             # 🔧 تناقض: قاع وقمة فنفس الوقت → ما نعطيوش إشارة
             signal, confidence, reasons = "hold", 0.0, ["تناقض بين إشارة الشراء والبيع"]
         elif bottom_ok:
