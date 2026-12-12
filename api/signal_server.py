@@ -205,7 +205,7 @@ SUPPORTED_SYMBOLS = (
 
 CONFIDENCE_THRESHOLD = float(os.getenv("SIGNAL_CONFIDENCE_THRESHOLD", "0.80"))
 CACHE_TTL_SECONDS = int(os.getenv("SIGNAL_CACHE_TTL", "300"))
-
+AI_SIGNALS_ENABLED = os.getenv("AI_SIGNALS_ENABLED", "false").lower() == "true"
 # منع التكرار: مدة التبريد بين إشارتين لنفس الرمز (بالدقائق)
 SIGNAL_COOLDOWN_SECONDS = int(os.getenv("SIGNAL_COOLDOWN_MINUTES", "60")) * 60
 
