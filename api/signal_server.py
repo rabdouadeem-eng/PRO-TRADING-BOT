@@ -60,9 +60,7 @@ TWELVEDATA_URL = "https://api.twelvedata.com/time_series"
 
 FOREX_SYMBOL_MAP = {
     "XAUUSD": "XAU/USD",
-    "EURUSD": "EUR/USD",
-    "GBPUSD": "GBP/USD",
-    "USDJPY": "USD/JPY",
+    
 }
 FOREX_SYMBOLS = list(FOREX_SYMBOL_MAP.keys())
 
