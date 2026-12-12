@@ -2,19 +2,13 @@
 signal_server.py
 =================
 Flask API يكشف إشارات التداول (buy/sell/hold) لـ PRO-TRADING-BOT.
-
-🔧 نسخة مصلّحة (14 نوفمبر 2026):
-   - التركيز على الذهب والفوركس فقط (الكريبتو معطل افتراضياً، يبقى في Sandoq)
-   - منع الإشارات وقت ما السوق مسكّر (من الجمعة 22:00 UTC حتى الأحد 22:00 UTC)
-   - منع التكرار (cooldown) ومنع إشارة عكسية خلال فترة التبريد
-   - إلا كان شراء وبيع مؤهلين فنفس الوقت → HOLD (تناقض)
-   - ستوب وهدف مبنيين على ATR وكيبانو فالإشارة وفتيليغرام
+نسخة الذهب فقط (XAUUSD) — الإثنين → الجمعة، 00:00-10:00 بتوقيت الجزائر.
 """
 
 import os
 import time
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import requests
 import pandas as pd
@@ -58,9 +52,11 @@ def get_klines_mexc(symbol: str, interval: str = "1m", limit: int = 100):
 TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "")
 TWELVEDATA_URL = "https://api.twelvedata.com/time_series"
 
+# 🔧 الفاصل الزمني للإشارات (15min باش يتوافق مع M15 اللي تراجع عليه)
+SIGNAL_INTERVAL = os.getenv("SIGNAL_INTERVAL", "15min")
+
 FOREX_SYMBOL_MAP = {
     "XAUUSD": "XAU/USD",
-    
 }
 FOREX_SYMBOLS = list(FOREX_SYMBOL_MAP.keys())
 
@@ -82,7 +78,43 @@ def is_forex_market_open(now=None) -> bool:
     return True
 
 
-def get_klines_forex(symbol: str, interval: str = "5min", limit: int = 100):
+# 🕐 وقت التداول: الإثنين → الجمعة، 00:00-10:00 بتوقيت الجزائر (UTC+1) مع راحة ساعتين
+TRADE_START_HOUR = int(os.getenv("TRADE_START_HOUR", "0"))
+TRADE_END_HOUR = int(os.getenv("TRADE_END_HOUR", "10"))
+REST_START_HOUR = int(os.getenv("REST_START_HOUR", "3"))
+REST_END_HOUR = int(os.getenv("REST_END_HOUR", "5"))
+LOCAL_TZ = timezone(timedelta(hours=1))
+
+
+def is_trading_window(now=None) -> bool:
+    now = now or datetime.now(LOCAL_TZ)
+    if now.weekday() > 4:
+        return False
+    if not (TRADE_START_HOUR <= now.hour < TRADE_END_HOUR):
+        return False
+    if REST_START_HOUR <= now.hour < REST_END_HOUR:
+        return False
+    return True
+
+
+def _td_to_df(values):
+    """يحول رد Twelve Data لـ DataFrame نظيف (بلا الشمعة اللي ما سكرتش)."""
+    df = pd.DataFrame(values)
+    df = df.rename(columns={"datetime": "timestamp"})
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col].astype(float)
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
+    else:
+        df["volume"] = 0.0
+    df = df.iloc[::-1].reset_index(drop=True)
+    # 🔧 نحيدو آخر شمعة (ما سكرتش بعد) باش الإشارة تتبنى على شموع مسكّرة فقط
+    df = df.iloc[:-1].reset_index(drop=True)
+    return df
+
+
+def get_klines_forex(symbol: str, interval: str = None, limit: int = 100):
+    interval = interval or SIGNAL_INTERVAL
     if not TWELVEDATA_API_KEY:
         logger.warning("⚠️ TWELVEDATA_API_KEY غير موجود — الفوركس معطل")
         return None
@@ -106,20 +138,15 @@ def get_klines_forex(symbol: str, interval: str = "5min", limit: int = 100):
         if not values:
             logger.error(f"❌ رد Twelve Data بلا بيانات لـ {symbol}: {raw}")
             return None
-        df = pd.DataFrame(values)
-        df = df.rename(columns={"datetime": "timestamp"})
-        for col in ["open", "high", "low", "close"]:
-            df[col] = df[col].astype(float)
-        df["volume"] = df.get("volume", 0)
-        df = df.iloc[::-1].reset_index(drop=True)
-        return df
+        return _td_to_df(values)
     except Exception as e:
         logger.error(f"❌ خطأ فـ جلب بيانات Twelve Data لـ {symbol}: {e}")
         return None
 
 
-def get_all_forex_klines_batch(interval: str = "5min", limit: int = 100) -> dict:
-    """يرجع dict: {symbol_internal: DataFrame} لكل الأزواج، بطلب واحد فقط."""
+def get_all_forex_klines_batch(interval: str = None, limit: int = 100) -> dict:
+    """يرجع dict: {symbol_internal: DataFrame}."""
+    interval = interval or SIGNAL_INTERVAL
     result = {}
     if not TWELVEDATA_API_KEY:
         logger.warning("⚠️ TWELVEDATA_API_KEY غير موجود — الفوركس معطل")
@@ -156,13 +183,7 @@ def get_all_forex_klines_batch(interval: str = "5min", limit: int = 100) -> dict
             if not values:
                 logger.error(f"❌ رد Twelve Data (batch) بلا بيانات لـ {td_symbol}: {payload}")
                 continue
-            df = pd.DataFrame(values)
-            df = df.rename(columns={"datetime": "timestamp"})
-            for col in ["open", "high", "low", "close"]:
-                df[col] = df[col].astype(float)
-            df["volume"] = df.get("volume", 0)
-            df = df.iloc[::-1].reset_index(drop=True)
-            result[internal_symbol] = df
+            result[internal_symbol] = _td_to_df(values)
 
     except Exception as e:
         logger.error(f"❌ خطأ فـ جلب بيانات Twelve Data (batch): {e}")
@@ -287,9 +308,13 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         if market == "forex" and not is_forex_market_open():
             return _hold(symbol, ["السوق مسكّر"])
 
+        # 🔧 خارج وقت التداول (الإثنين-الجمعة 00:00-10:00، راحة 03:00-05:00)
+        if not is_trading_window():
+            return _hold(symbol, ["خارج وقت التداول"])
+
         if df is None:
             if market == "forex":
-                df = get_klines_forex(symbol, interval="5min", limit=100)
+                df = get_klines_forex(symbol)
             else:
                 df = get_klines_mexc(symbol, interval="5m", limit=100)
 
@@ -377,7 +402,7 @@ def _get_cached_or_compute(symbol: str, market: str = None) -> dict:
 
 
 def _get_or_compute_all_forex_batch() -> list:
-    """يجيب كل الأزواج بطلب HTTP واحد (batch). السوق مسكّر → ما كاين حتى طلب."""
+    """يجيب كل الأزواج بطلب HTTP واحد (batch). برا وقت التداول ما كاين حتى طلب."""
     now = time.time()
     cached_results = {}
     missing = []
@@ -391,8 +416,8 @@ def _get_or_compute_all_forex_batch() -> list:
                 missing.append(s)
 
     if missing:
-        if is_forex_market_open():
-            batch_data = get_all_forex_klines_batch(interval="5min", limit=100)
+        if is_forex_market_open() and is_trading_window():
+            batch_data = get_all_forex_klines_batch()
         else:
             batch_data = {}
         for s in missing:
@@ -492,6 +517,7 @@ def get_all_forex_signals():
     return jsonify({
         "threshold": CONFIDENCE_THRESHOLD,
         "market_open": is_forex_market_open(),
+        "trading_window": is_trading_window(),
         "signals": results,
         "ts": time.time(),
     })
@@ -537,6 +563,8 @@ def health():
         "auto_trade": AUTO_TRADE_ENABLED,
         "crypto_enabled": CRYPTO_ENABLED,
         "market_open": is_forex_market_open(),
+        "trading_window": is_trading_window(),
+        "interval": SIGNAL_INTERVAL,
     })
 
 
