@@ -144,7 +144,7 @@ def get_klines_forex(symbol: str, interval: str = None, limit: int = 300):
         return None
 
 
-def get_all_forex_klines_batch(interval: str = None, limit: int = 100) -> dict:
+def get_all_forex_klines_batch(interval: str = None, limit: int = 300) -> dict:
     """يرجع dict: {symbol_internal: DataFrame}."""
     interval = interval or SIGNAL_INTERVAL
     result = {}
