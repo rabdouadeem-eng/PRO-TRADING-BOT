@@ -332,7 +332,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         bottom_ok = bottom["is_bottom"] and bottom["confidence"] >= CONFIDENCE_THRESHOLD
         top_ok = top["is_top"] and top["confidence"] >= CONFIDENCE_THRESHOLD
 
-       if bottom_ok and top_ok:
+        if bottom_ok and top_ok:
             # 🔧 تناقض: قاع وقمة فنفس الوقت → ما نعطيوش إشارة
             signal, confidence, reasons = "hold", 0.0, ["تناقض بين إشارة الشراء والبيع"]
         elif bottom_ok:
@@ -342,7 +342,48 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         elif AI_SIGNALS_ENABLED and ai_pred["confidence"] >= CONFIDENCE_THRESHOLD:
             signal, confidence, reasons = ai_pred["signal"], ai_pred["confidence"], ["تنبؤ نموذج AI"]
         else:
-            signal, confidence, reasons = "hold", max(bottom["confidence"], top["confidence"]), [] 
+            signal, confidence, reasons = "hold", max(bottom["confidence"], top["confidence"]), []
+
+        notify = False
+        if signal in ("buy", "sell"):
+            now = time.time()
+            with _signal_lock:
+                last = _last_signal.get(symbol)
+                if last and (now - last["ts"]) < SIGNAL_COOLDOWN_SECONDS:
+                    if last["signal"] != signal:
+                        # 🔧 إشارة عكسية خلال فترة التبريد → نتجاهلوها
+                        signal = "hold"
+                        reasons = ["إشارة عكسية خلال فترة التبريد — متجاهلة"]
+                    # نفس الاتجاه خلال التبريد → نخليها بلا تنبيه جديد
+                else:
+                    _last_signal[symbol] = {"signal": signal, "ts": now}
+                    notify = True
+
+        sl = tp = None
+        if signal in ("buy", "sell"):
+            if atr and atr > 0:
+                if signal == "buy":
+                    sl, tp = price - ATR_SL_MULT * atr, price + ATR_TP_MULT * atr
+                else:
+                    sl, tp = price + ATR_SL_MULT * atr, price - ATR_TP_MULT * atr
+            else:
+                if signal == "buy":
+                    sl, tp = price * (1 - AUTO_TRADE_SL_PCT), price * (1 + AUTO_TRADE_TP_PCT)
+                else:
+                    sl, tp = price * (1 + AUTO_TRADE_SL_PCT), price * (1 - AUTO_TRADE_TP_PCT)
+
+        if notify:
+            send_telegram_alert(symbol, signal, confidence, price, reasons, sl=sl, tp=tp)
+
+        return {
+            "symbol": symbol, "signal": signal,
+            "confidence": round(float(confidence), 4),
+            "reasons": reasons, "price": price,
+            "atr": atr, "sl": sl, "tp": tp,
+        }
+    except Exception as e:
+        logger.error(f"❌ خطأ فـ حساب الإشارة لـ {symbol}: {e}")
+        return _hold(symbol, [f"error: {e}"])
 
         notify = False
         if signal in ("buy", "sell"):
