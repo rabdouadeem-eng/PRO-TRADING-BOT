@@ -113,7 +113,7 @@ def _td_to_df(values):
     return df
 
 
-def get_klines_forex(symbol: str, interval: str = None, limit: int = 100):
+def get_klines_forex(symbol: str, interval: str = None, limit: int = 300):
     interval = interval or SIGNAL_INTERVAL
     if not TWELVEDATA_API_KEY:
         logger.warning("⚠️ TWELVEDATA_API_KEY غير موجود — الفوركس معطل")
