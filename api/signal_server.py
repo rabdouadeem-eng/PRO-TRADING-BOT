@@ -2,7 +2,7 @@
 signal_server.py
 =================
 Flask API يكشف إشارات التداول (buy/sell/hold) لـ PRO-TRADING-BOT.
-نسخة الذهب فقط (XAUUSD) — الإثنين → الجمعة، 00:00-10:00 بتوقيت الجزائر.
+نسخة الذهب فقط (XAUUSD) — الإثنين → الجمعة، وقت العمل من متغير TRADE_WINDOWS (توقيت الجزائر).
 """
 
 import os
@@ -78,23 +78,35 @@ def is_forex_market_open(now=None) -> bool:
     return True
 
 
-# 🕐 وقت التداول: الإثنين → الجمعة، 00:00-10:00 بتوقيت الجزائر (UTC+1) مع راحة ساعتين
-TRADE_START_HOUR = int(os.getenv("TRADE_START_HOUR", "0"))
-TRADE_END_HOUR = int(os.getenv("TRADE_END_HOUR", "10"))
-REST_START_HOUR = int(os.getenv("REST_START_HOUR", "3"))
-REST_END_HOUR = int(os.getenv("REST_END_HOUR", "5"))
+# 🕐 وقت التداول: الإثنين → الجمعة بتوقيت الجزائر (UTC+1)
+# المتغير TRADE_WINDOWS فـ Render، مثال: "0-2,8-17" يعني 00h-02h و 08h-17h
+# القيمة الافتراضية = نفس السلوك القديم (00-03 و 05-10)
 LOCAL_TZ = timezone(timedelta(hours=1))
+
+
+def _parse_windows(spec: str):
+    windows = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        start, end = part.split("-")
+        windows.append((int(start), int(end)))
+    return windows
+
+
+try:
+    TRADE_WINDOWS = _parse_windows(os.getenv("TRADE_WINDOWS", "0-3,5-10"))
+except Exception:
+    logger.error("❌ TRADE_WINDOWS غير صالح — نستعمل القيمة الافتراضية 0-3,5-10")
+    TRADE_WINDOWS = [(0, 3), (5, 10)]
 
 
 def is_trading_window(now=None) -> bool:
     now = now or datetime.now(LOCAL_TZ)
     if now.weekday() > 4:
         return False
-    if not (TRADE_START_HOUR <= now.hour < TRADE_END_HOUR):
-        return False
-    if REST_START_HOUR <= now.hour < REST_END_HOUR:
-        return False
-    return True
+    return any(start <= now.hour < end for start, end in TRADE_WINDOWS)
 
 
 def _td_to_df(values):
@@ -110,6 +122,11 @@ def _td_to_df(values):
     df = df.iloc[::-1].reset_index(drop=True)
     # 🔧 نحيدو آخر شمعة (ما سكرتش بعد) باش الإشارة تتبنى على شموع مسكّرة فقط
     df = df.iloc[:-1].reset_index(drop=True)
+    if len(df) > 0:
+        logger.info(
+            f"🕒 آخر شمعة مسكّرة (UTC): {df['timestamp'].iloc[-1]} "
+            f"| close={df['close'].iloc[-1]}"
+        )
     return df
 
 
@@ -128,6 +145,7 @@ def get_klines_forex(symbol: str, interval: str = None, limit: int = 300):
                 "symbol": td_symbol,
                 "interval": interval,
                 "outputsize": limit,
+                "timezone": "UTC",
                 "apikey": TWELVEDATA_API_KEY,
             },
             timeout=10,
@@ -162,6 +180,7 @@ def get_all_forex_klines_batch(interval: str = None, limit: int = 300) -> dict:
                 "symbol": td_symbols_str,
                 "interval": interval,
                 "outputsize": limit,
+                "timezone": "UTC",
                 "apikey": TWELVEDATA_API_KEY,
             },
             timeout=15,
@@ -260,17 +279,19 @@ def _fmt_price(v) -> str:
 
 
 def send_telegram_alert(symbol: str, signal: str, confidence: float, price: float,
-                        reasons: list, sl=None, tp=None):
+                        reasons: list, sl=None, tp=None, candle_ts=None):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     emoji = "🟢" if signal == "buy" else "🔴"
     label = "شراء" if signal == "buy" else "بيع"
     reasons_txt = "\n".join(f"• {r}" for r in reasons) if reasons else "—"
+    candle_line = f"🕒 شمعة (UTC): {candle_ts}\n" if candle_ts else ""
     text = (
         f"{emoji} <b>إشارة {label} — {symbol}</b>\n"
         f"السعر: {_fmt_price(price)}\n"
         f"ستوب: {_fmt_price(sl)} | هدف: {_fmt_price(tp)}\n"
         f"الثقة: {confidence*100:.0f}%\n"
+        f"{candle_line}"
         f"الأسباب:\n{reasons_txt}\n"
         f"⚠️ للمراقبة فقط — القرار والتنفيذ يدوي"
     )
@@ -308,7 +329,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         if market == "forex" and not is_forex_market_open():
             return _hold(symbol, ["السوق مسكّر"])
 
-        # 🔧 خارج وقت التداول (الإثنين-الجمعة 00:00-10:00، راحة 03:00-05:00)
+        # 🔧 خارج وقت التداول (حسب TRADE_WINDOWS)
         if not is_trading_window():
             return _hold(symbol, ["خارج وقت التداول"])
 
@@ -320,6 +341,9 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
 
         if df is None or len(df) < 30:
             return _hold(symbol, ["بيانات غير كافية"])
+
+        # وقت آخر شمعة مسكّرة (UTC) — يتعرض فـ التنبيه باش نقارنوه مع الشارت
+        candle_ts = str(df["timestamp"].iloc[-1]) if "timestamp" in df.columns else None
 
         df = indicators.add_all_indicators(df)
         bottom = detector.detect_bottom(df)
@@ -373,54 +397,17 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
                     sl, tp = price * (1 + AUTO_TRADE_SL_PCT), price * (1 - AUTO_TRADE_TP_PCT)
 
         if notify:
-            send_telegram_alert(symbol, signal, confidence, price, reasons, sl=sl, tp=tp)
+            send_telegram_alert(
+                symbol, signal, confidence, price, reasons,
+                sl=sl, tp=tp, candle_ts=candle_ts,
+            )
 
         return {
             "symbol": symbol, "signal": signal,
             "confidence": round(float(confidence), 4),
             "reasons": reasons, "price": price,
             "atr": atr, "sl": sl, "tp": tp,
-        }
-    except Exception as e:
-        logger.error(f"❌ خطأ فـ حساب الإشارة لـ {symbol}: {e}")
-        return _hold(symbol, [f"error: {e}"])
-
-        notify = False
-        if signal in ("buy", "sell"):
-            now = time.time()
-            with _signal_lock:
-                last = _last_signal.get(symbol)
-                if last and (now - last["ts"]) < SIGNAL_COOLDOWN_SECONDS:
-                    if last["signal"] != signal:
-                        # 🔧 إشارة عكسية خلال فترة التبريد → نتجاهلوها
-                        signal = "hold"
-                        reasons = ["إشارة عكسية خلال فترة التبريد — متجاهلة"]
-                    # نفس الاتجاه خلال التبريد → نخليها بلا تنبيه جديد
-                else:
-                    _last_signal[symbol] = {"signal": signal, "ts": now}
-                    notify = True
-
-        sl = tp = None
-        if signal in ("buy", "sell"):
-            if atr and atr > 0:
-                if signal == "buy":
-                    sl, tp = price - ATR_SL_MULT * atr, price + ATR_TP_MULT * atr
-                else:
-                    sl, tp = price + ATR_SL_MULT * atr, price - ATR_TP_MULT * atr
-            else:
-                if signal == "buy":
-                    sl, tp = price * (1 - AUTO_TRADE_SL_PCT), price * (1 + AUTO_TRADE_TP_PCT)
-                else:
-                    sl, tp = price * (1 + AUTO_TRADE_SL_PCT), price * (1 - AUTO_TRADE_TP_PCT)
-
-        if notify:
-            send_telegram_alert(symbol, signal, confidence, price, reasons, sl=sl, tp=tp)
-
-        return {
-            "symbol": symbol, "signal": signal,
-            "confidence": round(float(confidence), 4),
-            "reasons": reasons, "price": price,
-            "atr": atr, "sl": sl, "tp": tp,
+            "candle_ts": candle_ts,
         }
     except Exception as e:
         logger.error(f"❌ خطأ فـ حساب الإشارة لـ {symbol}: {e}")
@@ -477,7 +464,7 @@ tracker.start_background_checker()
 def _auto_trade_loop():
     logger.info(
         f"🤖 الفتح التلقائي (Paper) — عتبة الثقة: {CONFIDENCE_THRESHOLD} "
-        f"| ATR SL x{ATR_SL_MULT} / TP x{ATR_TP_MULT}"
+        f"| ATR SL x{ATR_SL_MULT} / TP x{ATR_TP_MULT} | نوافذ: {TRADE_WINDOWS}"
     )
     while True:
         try:
@@ -607,168 +594,3 @@ def health():
         "trading_window": is_trading_window(),
         "interval": SIGNAL_INTERVAL,
     })
-
-
-@app.route("/api/settings", methods=["GET"])
-def get_settings():
-    return jsonify({
-        "capital": INITIAL_CAPITAL,
-        "risk_pct": RISK_PER_TRADE_PCT,
-        "sl_pct": round(AUTO_TRADE_SL_PCT * 100, 2),
-        "tp_pct": round(AUTO_TRADE_TP_PCT * 100, 2),
-        "atr_sl_mult": ATR_SL_MULT,
-        "atr_tp_mult": ATR_TP_MULT,
-        "cooldown_minutes": SIGNAL_COOLDOWN_SECONDS // 60,
-        "confidence_threshold": CONFIDENCE_THRESHOLD,
-    })
-
-
-FOREX_DASHBOARD_HTML = """<!DOCTYPE html>
-<html dir="rtl" lang="ar">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>صندوق الفوركس — PRO TRADING BOT</title>
-<style>
-  body { background:#0d0d0d; color:#eee; font-family:sans-serif; margin:0; padding:12px; }
-  h2 { font-size:16px; margin:14px 0 8px; }
-  .card { background:#161616; border:1px solid #2a2a2a; border-radius:10px; padding:12px; margin-bottom:14px; }
-  .sig-row { padding:10px 0; border-bottom:1px solid #222; }
-  .sig-row:last-child { border-bottom:none; }
-  .sig-top { display:flex; justify-content:space-between; align-items:center; }
-  .sig-reason { font-size:11px; color:#888; margin-top:4px; }
-  .buy { color:#2ecc71; } .sell { color:#e74c3c; } .hold { color:#e6b800; }
-  .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-  .stat-box { background:#0d0d0d; border:1px solid #2a2a2a; border-radius:8px; padding:8px; text-align:center; }
-  .stat-box .val { font-size:16px; font-weight:bold; }
-  .stat-box .lbl { font-size:11px; color:#999; }
-  table { width:100%; border-collapse:collapse; font-size:11px; }
-  th, td { text-align:center; padding:6px 3px; border-bottom:1px solid #222; }
-  .auto-badge { display:inline-block; background:#1e9e50; color:#fff; font-size:11px; padding:3px 8px; border-radius:6px; margin-bottom:10px; }
-  .closed-badge { display:inline-block; background:#b03a2e; color:#fff; font-size:11px; padding:3px 8px; border-radius:6px; margin-bottom:10px; }
-  #refresh-note { color:#8B949E; font-size:12px; text-align:center; margin-top:10px; }
-</style>
-</head>
-<body>
-  <div class="auto-badge">🤖 Paper Trading — ذهب وفوركس</div>
-  <span id="market-badge"></span>
-
-  <h2>💱 الإعدادات</h2>
-  <div class="card stats" id="settings"></div>
-
-  <h2>📊 الإشارات الحية</h2>
-  <div class="card" id="signals">جاري التحميل...</div>
-
-  <h2>📈 الإحصائيات</h2>
-  <div class="card stats" id="stats"></div>
-
-  <h2>🧾 سجل الصفقات (Paper)</h2>
-  <div class="card">
-    <table>
-      <thead><tr><th>الزوج</th><th>الاتجاه</th><th>دخول</th><th>SL</th><th>TP</th><th>الحالة</th></tr></thead>
-      <tbody id="trades"><tr><td colspan="6">جاري التحميل...</td></tr></tbody>
-    </table>
-  </div>
-
-  <div id="refresh-note">يتحدث تلقائياً كل 30 ثانية</div>
-
-<script>
-async function getJSON(url) {
-  const r = await fetch(url);
-  return r.json();
-}
-function fmt(v) {
-  if (typeof v === "number") return Math.abs(v) < 10 ? v.toFixed(5) : v.toFixed(2);
-  return (v === null || v === undefined) ? "—" : String(v);
-}
-function signalClass(sig) {
-  if (sig === "buy") return "buy";
-  if (sig === "sell") return "sell";
-  return "hold";
-}
-function signalLabel(sig) {
-  if (sig === "buy") return "🟢 BUY";
-  if (sig === "sell") return "🔴 SELL";
-  return "🟡 HOLD";
-}
-function boxes(obj) {
-  return Object.entries(obj)
-    .filter(function (e) { return e[1] === null || typeof e[1] !== "object"; })
-    .map(function (e) {
-      return '<div class="stat-box"><div class="val">' + fmt(e[1]) + '</div><div class="lbl">' + e[0] + '</div></div>';
-    }).join("");
-}
-
-async function loadSignals() {
-  try {
-    const d = await getJSON("/api/forex-signals");
-    document.getElementById("market-badge").innerHTML = d.market_open
-      ? ""
-      : '<div class="closed-badge">⛔ السوق مسكّر</div>';
-    document.getElementById("signals").innerHTML = d.signals.map(function (s) {
-      const extra = (s.sl && s.tp)
-        ? ' | SL ' + fmt(s.sl) + ' | TP ' + fmt(s.tp)
-        : "";
-      return '<div class="sig-row"><div class="sig-top"><b>' + s.symbol + '</b>' +
-        '<span class="' + signalClass(s.signal) + '">' + signalLabel(s.signal) +
-        ' (' + Math.round(s.confidence * 100) + '%)</span></div>' +
-        '<div class="sig-reason">السعر: ' + fmt(s.price) + extra + '</div>' +
-        '<div class="sig-reason">' + (s.reasons || []).join(" • ") + '</div></div>';
-    }).join("");
-  } catch (e) {
-    document.getElementById("signals").textContent = "خطأ فـ التحميل";
-  }
-}
-
-async function loadSettings() {
-  try {
-    document.getElementById("settings").innerHTML = boxes(await getJSON("/api/settings"));
-  } catch (e) {}
-}
-
-async function loadStats() {
-  try {
-    document.getElementById("stats").innerHTML = boxes(await getJSON("/api/trade-stats"));
-  } catch (e) {}
-}
-
-async function loadTrades() {
-  try {
-    let data = await getJSON("/api/trades");
-    let list = Array.isArray(data) ? data : [].concat.apply([], Object.values(data).filter(Array.isArray));
-    const body = document.getElementById("trades");
-    if (!list.length) {
-      body.innerHTML = '<tr><td colspan="6">ما كاين حتى صفقة</td></tr>';
-      return;
-    }
-    body.innerHTML = list.slice(-30).reverse().map(function (t) {
-      const dir = t.direction || t.side || "";
-      const entry = t.entry_price !== undefined ? t.entry_price : t.price;
-      return '<tr><td>' + fmt(t.symbol) + '</td><td class="' + signalClass(dir) + '">' + dir +
-        '</td><td>' + fmt(entry) + '</td><td>' + fmt(t.sl) + '</td><td>' + fmt(t.tp) +
-        '</td><td>' + fmt(t.status) + '</td></tr>';
-    }).join("");
-  } catch (e) {}
-}
-
-function refreshAll() {
-  loadSettings();
-  loadSignals();
-  loadStats();
-  loadTrades();
-}
-refreshAll();
-setInterval(refreshAll, 30000);
-</script>
-</body>
-</html>
-"""
-
-
-@app.route("/", methods=["GET"])
-def forex_dashboard():
-    return FOREX_DASHBOARD_HTML
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")))
