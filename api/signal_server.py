@@ -553,4 +553,114 @@ def _auto_trade_loop():
                 if sig["price"] is None or sig.get("sl") is None or sig.get("tp") is None:
                     continue
 
-                price = si
+                price = sig["price"]
+                direction = sig["signal"]
+                sl, tp = sig["sl"], sig["tp"]
+                reason = " + ".join(sig.get("reasons", [])) or "تداول تلقائي"
+
+                result = tracker.open_trade(
+                    symbol=symbol,
+                    direction=direction,
+                    price=price,
+                    sl=sl,
+                    tp=tp,
+                    market=market,
+                    reason=reason,
+                )
+                if result.get("error") == "duplicate_position":
+                    continue
+                logger.info(
+                    f"🟢 صفقة Paper {direction} {symbol} @ {price} "
+                    f"(ثقة {sig['confidence']}) SL:{round(sl, 4)} TP:{round(tp, 4)}"
+                )
+        except Exception as e:
+            logger.error(f"❌ خطأ فـ الفتح التلقائي: {e}")
+        time.sleep(AUTO_TRADE_INTERVAL_SECONDS)
+
+
+if AUTO_TRADE_ENABLED:
+    threading.Thread(target=_auto_trade_loop, daemon=True).start()
+else:
+    logger.info("⏸️ الفتح التلقائي معطل (AUTO_TRADE_ENABLED=false)")
+
+
+@app.route("/api/signal/<symbol>", methods=["GET"])
+def get_signal(symbol):
+    symbol = symbol.upper()
+    if symbol not in SUPPORTED_SYMBOLS:
+        return jsonify({"error": f"symbol {symbol} not supported"}), 400
+    return jsonify(_get_cached_or_compute(symbol, market="crypto"))
+
+
+@app.route("/api/signals", methods=["GET"])
+def get_all_signals():
+    results = [_get_cached_or_compute(s, market="crypto") for s in SUPPORTED_SYMBOLS]
+    return jsonify({"threshold": CONFIDENCE_THRESHOLD, "signals": results, "ts": time.time()})
+
+
+@app.route("/api/forex-signal/<symbol>", methods=["GET"])
+def get_forex_signal(symbol):
+    symbol = symbol.upper()
+    if symbol not in FOREX_SYMBOLS:
+        return jsonify({"error": f"symbol {symbol} not supported"}), 400
+    return jsonify(_get_cached_or_compute(symbol, market="forex"))
+
+
+@app.route("/api/forex-signals", methods=["GET"])
+def get_all_forex_signals():
+    results = _get_or_compute_all_forex_batch()
+    return jsonify({
+        "threshold": CONFIDENCE_THRESHOLD,
+        "market_open": is_forex_market_open(),
+        "trading_window": is_trading_window(),
+        "signals": results,
+        "ts": time.time(),
+    })
+
+
+@app.route("/api/trade/open", methods=["POST"])
+def open_trade():
+    data = request.get_json(force=True)
+    result = tracker.open_trade(
+        symbol=data["symbol"],
+        direction=data["direction"],
+        price=float(data["price"]),
+        sl=float(data["sl"]),
+        tp=float(data["tp"]),
+        market=data.get("market", "forex"),
+        reason=data.get("reason", ""),
+    )
+    return jsonify(result)
+
+
+@app.route("/api/trade/close/<int:trade_id>", methods=["POST"])
+def close_trade(trade_id):
+    result = tracker.close_trade(trade_id)
+    if result is None:
+        return jsonify({"error": "trade not found or already closed"}), 404
+    return jsonify(result)
+
+
+@app.route("/api/trades", methods=["GET"])
+def get_trades():
+    return jsonify(tracker.get_all_trades())
+
+
+@app.route("/api/trade-stats", methods=["GET"])
+def get_trade_stats():
+    return jsonify(tracker.get_stats())
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    return jsonify({
+        "status": "ok",
+        "auto_trade": AUTO_TRADE_ENABLED,
+        "crypto_enabled": CRYPTO_ENABLED,
+        "market_open": is_forex_market_open(),
+        "trading_window": is_trading_window(),
+        "interval": SIGNAL_INTERVAL,
+        "cooldown_minutes": SIGNAL_COOLDOWN_SECONDS // 60,
+        "trend_filter": TREND_FILTER,
+        "trade_windows": TRADE_WINDOWS,
+    })
