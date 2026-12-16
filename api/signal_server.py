@@ -3,6 +3,7 @@ signal_server.py
 =================
 Flask API يكشف إشارات التداول (buy/sell/hold) لـ PRO-TRADING-BOT.
 نسخة الذهب فقط (XAUUSD) — الإثنين → الجمعة، وقت العمل من متغير TRADE_WINDOWS (توقيت الجزائر).
+فيها فلتر الترند (EMA50 / EMA200) يتحكم فيه متغير TREND_FILTER.
 """
 
 import os
@@ -233,6 +234,14 @@ ATR_PERIOD = int(os.getenv("ATR_PERIOD", "14"))
 ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "2.0"))
 ATR_TP_MULT = float(os.getenv("ATR_TP_MULT", "3.0"))
 
+# 🧭 فلتر الترند (EMA سريع ضد EMA بطيء على M15)
+# TREND_FILTER: off = مطفي | strong = يمنع الإشارات ضد ترند قوي فقط | all = يمنع أي إشارة ضد الترند
+TREND_FILTER = os.getenv("TREND_FILTER", "strong").lower()
+TREND_FAST_EMA = int(os.getenv("TREND_FAST_EMA", "50"))
+TREND_SLOW_EMA = int(os.getenv("TREND_SLOW_EMA", "200"))
+# الترند "قوي" إذا الفرق بين الـ EMA ين >= هاد العدد × ATR
+TREND_STRONG_ATR_MULT = float(os.getenv("TREND_STRONG_ATR_MULT", "1.0"))
+
 # التداول التلقائي (Paper Trading فقط، ما ينفذش على حساب حقيقي)
 AUTO_TRADE_ENABLED = os.getenv("AUTO_TRADE_ENABLED", "true").lower() == "true"
 AUTO_TRADE_SL_PCT = float(os.getenv("AUTO_TRADE_SL_PCT", "1.5")) / 100
@@ -279,19 +288,21 @@ def _fmt_price(v) -> str:
 
 
 def send_telegram_alert(symbol: str, signal: str, confidence: float, price: float,
-                        reasons: list, sl=None, tp=None, candle_ts=None):
+                        reasons: list, sl=None, tp=None, candle_ts=None, trend_txt=None):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     emoji = "🟢" if signal == "buy" else "🔴"
     label = "شراء" if signal == "buy" else "بيع"
     reasons_txt = "\n".join(f"• {r}" for r in reasons) if reasons else "—"
     candle_line = f"🕒 شمعة (UTC): {candle_ts}\n" if candle_ts else ""
+    trend_line = f"🧭 الترند: {trend_txt}\n" if trend_txt else ""
     text = (
         f"{emoji} <b>إشارة {label} — {symbol}</b>\n"
         f"السعر: {_fmt_price(price)}\n"
         f"ستوب: {_fmt_price(sl)} | هدف: {_fmt_price(tp)}\n"
         f"الثقة: {confidence*100:.0f}%\n"
         f"{candle_line}"
+        f"{trend_line}"
         f"الأسباب:\n{reasons_txt}\n"
         f"⚠️ للمراقبة فقط — القرار والتنفيذ يدوي"
     )
@@ -314,6 +325,45 @@ def _atr(df, period: int = 14):
         return float(val) if pd.notna(val) else None
     except Exception:
         return None
+
+
+def _trend_info(df, atr):
+    """يحسب الترند من EMA سريع/بطيء. يرجع dict أو None إذا الشموع ما كافيش."""
+    try:
+        close = df["close"]
+        if len(close) < TREND_SLOW_EMA + 5:
+            return None
+        fast = float(close.ewm(span=TREND_FAST_EMA, adjust=False).mean().iloc[-1])
+        slow = float(close.ewm(span=TREND_SLOW_EMA, adjust=False).mean().iloc[-1])
+        gap = fast - slow
+        direction = "up" if gap > 0 else "down"
+        strong = bool(atr and atr > 0 and abs(gap) >= TREND_STRONG_ATR_MULT * atr)
+        return {"direction": direction, "strong": strong, "gap": round(gap, 2)}
+    except Exception:
+        return None
+
+
+def _trend_text(trend) -> str:
+    if not trend:
+        return ""
+    name = "صاعد" if trend["direction"] == "up" else "هابط"
+    power = "قوي" if trend["strong"] else "عادي"
+    return f"{name} ({power})"
+
+
+def _trend_blocks(signal: str, trend) -> bool:
+    """واش الفلتر يمنع هاد الإشارة (ضد الترند)؟"""
+    if TREND_FILTER == "off" or not trend:
+        return False
+    against = (
+        (signal == "buy" and trend["direction"] == "down")
+        or (signal == "sell" and trend["direction"] == "up")
+    )
+    if not against:
+        return False
+    if TREND_FILTER == "all":
+        return True
+    return trend["strong"]  # وضع strong
 
 
 def _hold(symbol: str, reasons: list, confidence: float = 0.0, price=None) -> dict:
@@ -345,6 +395,10 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         # وقت آخر شمعة مسكّرة (UTC) — يتعرض فـ التنبيه باش نقارنوه مع الشارت
         candle_ts = str(df["timestamp"].iloc[-1]) if "timestamp" in df.columns else None
 
+        # الترند يتحسب على الشموع الخام قبل المؤشرات
+        trend = _trend_info(df, _atr(df, ATR_PERIOD))
+        trend_txt = _trend_text(trend)
+
         df = indicators.add_all_indicators(df)
         bottom = detector.detect_bottom(df)
         top = detector.detect_top(df)
@@ -367,6 +421,16 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
             signal, confidence, reasons = ai_pred["signal"], ai_pred["confidence"], ["تنبؤ نموذج AI"]
         else:
             signal, confidence, reasons = "hold", max(bottom["confidence"], top["confidence"]), []
+
+        # 🧭 فلتر الترند — قبل الاستراحة، باش الإشارة الممنوعة ما تبدا حتى استراحة
+        if signal in ("buy", "sell") and _trend_blocks(signal, trend):
+            blocked = "شراء" if signal == "buy" else "بيع"
+            logger.info(
+                f"🧭 فلتر الترند منع إشارة {blocked} {symbol} @ {price} "
+                f"| الترند: {trend_txt} | شمعة {candle_ts}"
+            )
+            signal = "hold"
+            reasons = [f"فلتر الترند: منعنا إشارة {blocked} ضد ترند {trend_txt}"]
 
         notify = False
         if signal in ("buy", "sell"):
@@ -399,7 +463,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         if notify:
             send_telegram_alert(
                 symbol, signal, confidence, price, reasons,
-                sl=sl, tp=tp, candle_ts=candle_ts,
+                sl=sl, tp=tp, candle_ts=candle_ts, trend_txt=trend_txt,
             )
 
         return {
@@ -408,6 +472,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
             "reasons": reasons, "price": price,
             "atr": atr, "sl": sl, "tp": tp,
             "candle_ts": candle_ts,
+            "trend": trend,
         }
     except Exception as e:
         logger.error(f"❌ خطأ فـ حساب الإشارة لـ {symbol}: {e}")
@@ -464,7 +529,9 @@ tracker.start_background_checker()
 def _auto_trade_loop():
     logger.info(
         f"🤖 الفتح التلقائي (Paper) — عتبة الثقة: {CONFIDENCE_THRESHOLD} "
-        f"| ATR SL x{ATR_SL_MULT} / TP x{ATR_TP_MULT} | نوافذ: {TRADE_WINDOWS}"
+        f"| ATR SL x{ATR_SL_MULT} / TP x{ATR_TP_MULT} | نوافذ: {TRADE_WINDOWS} "
+        f"| استراحة: {SIGNAL_COOLDOWN_SECONDS // 60} د "
+        f"| فلتر الترند: {TREND_FILTER} (EMA{TREND_FAST_EMA}/{TREND_SLOW_EMA})"
     )
     while True:
         try:
@@ -486,111 +553,4 @@ def _auto_trade_loop():
                 if sig["price"] is None or sig.get("sl") is None or sig.get("tp") is None:
                     continue
 
-                price = sig["price"]
-                direction = sig["signal"]
-                sl, tp = sig["sl"], sig["tp"]
-                reason = " + ".join(sig.get("reasons", [])) or "تداول تلقائي"
-
-                result = tracker.open_trade(
-                    symbol=symbol,
-                    direction=direction,
-                    price=price,
-                    sl=sl,
-                    tp=tp,
-                    market=market,
-                    reason=reason,
-                )
-                if result.get("error") == "duplicate_position":
-                    continue
-                logger.info(
-                    f"🟢 صفقة Paper {direction} {symbol} @ {price} "
-                    f"(ثقة {sig['confidence']}) SL:{round(sl, 4)} TP:{round(tp, 4)}"
-                )
-        except Exception as e:
-            logger.error(f"❌ خطأ فـ الفتح التلقائي: {e}")
-        time.sleep(AUTO_TRADE_INTERVAL_SECONDS)
-
-
-if AUTO_TRADE_ENABLED:
-    threading.Thread(target=_auto_trade_loop, daemon=True).start()
-else:
-    logger.info("⏸️ الفتح التلقائي معطل (AUTO_TRADE_ENABLED=false)")
-
-
-@app.route("/api/signal/<symbol>", methods=["GET"])
-def get_signal(symbol):
-    symbol = symbol.upper()
-    if symbol not in SUPPORTED_SYMBOLS:
-        return jsonify({"error": f"symbol {symbol} not supported"}), 400
-    return jsonify(_get_cached_or_compute(symbol, market="crypto"))
-
-
-@app.route("/api/signals", methods=["GET"])
-def get_all_signals():
-    results = [_get_cached_or_compute(s, market="crypto") for s in SUPPORTED_SYMBOLS]
-    return jsonify({"threshold": CONFIDENCE_THRESHOLD, "signals": results, "ts": time.time()})
-
-
-@app.route("/api/forex-signal/<symbol>", methods=["GET"])
-def get_forex_signal(symbol):
-    symbol = symbol.upper()
-    if symbol not in FOREX_SYMBOLS:
-        return jsonify({"error": f"symbol {symbol} not supported"}), 400
-    return jsonify(_get_cached_or_compute(symbol, market="forex"))
-
-
-@app.route("/api/forex-signals", methods=["GET"])
-def get_all_forex_signals():
-    results = _get_or_compute_all_forex_batch()
-    return jsonify({
-        "threshold": CONFIDENCE_THRESHOLD,
-        "market_open": is_forex_market_open(),
-        "trading_window": is_trading_window(),
-        "signals": results,
-        "ts": time.time(),
-    })
-
-
-@app.route("/api/trade/open", methods=["POST"])
-def open_trade():
-    data = request.get_json(force=True)
-    result = tracker.open_trade(
-        symbol=data["symbol"],
-        direction=data["direction"],
-        price=float(data["price"]),
-        sl=float(data["sl"]),
-        tp=float(data["tp"]),
-        market=data.get("market", "forex"),
-        reason=data.get("reason", ""),
-    )
-    return jsonify(result)
-
-
-@app.route("/api/trade/close/<int:trade_id>", methods=["POST"])
-def close_trade(trade_id):
-    result = tracker.close_trade(trade_id)
-    if result is None:
-        return jsonify({"error": "trade not found or already closed"}), 404
-    return jsonify(result)
-
-
-@app.route("/api/trades", methods=["GET"])
-def get_trades():
-    return jsonify(tracker.get_all_trades())
-
-
-@app.route("/api/trade-stats", methods=["GET"])
-def get_trade_stats():
-    return jsonify(tracker.get_stats())
-
-
-@app.route("/api/health", methods=["GET"])
-def health():
-    return jsonify({
-        "status": "ok",
-        "auto_trade": AUTO_TRADE_ENABLED,
-        "crypto_enabled": CRYPTO_ENABLED,
-        "market_open": is_forex_market_open(),
-        "trading_window": is_trading_window(),
-        "interval": SIGNAL_INTERVAL,
-    })
+                price = si
