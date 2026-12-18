@@ -3,7 +3,7 @@ signal_server.py
 =================
 Flask API يكشف إشارات التداول (buy/sell/hold) لـ PRO-TRADING-BOT.
 نسخة الذهب فقط (XAUUSD) — الإثنين → الجمعة، وقت العمل من متغير TRADE_WINDOWS (توقيت الجزائر).
-فيها فلتر الترند (EMA50 / EMA200) يتحكم فيه متغير TREND_FILTER.
+فيها فلتر الترند (EMA50 / EMA200) ووكلاء القواعد (api/agents.py).
 """
 
 import os
@@ -21,6 +21,7 @@ from strategies.bottom_top_detector import BottomTopDetector
 from ai_teacher.trading_mentor import TradingMentor
 from utils.logger import setup_logger
 from api.position_tracker import PositionTracker
+from api.agents import evaluate_agents
 
 logger = setup_logger("signal_server")
 
@@ -242,6 +243,11 @@ TREND_SLOW_EMA = int(os.getenv("TREND_SLOW_EMA", "200"))
 # الترند "قوي" إذا الفرق بين الـ EMA ين >= هاد العدد × ATR
 TREND_STRONG_ATR_MULT = float(os.getenv("TREND_STRONG_ATR_MULT", "1.0"))
 
+# 🗳️ وكلاء القواعد (api/agents.py)
+# AGENTS_MODE: off = مطفي | log = يعرضو التصويت فقط بلا منع | on = يمنعو إذا المجموع < AGENTS_MIN_SCORE
+AGENTS_MODE = os.getenv("AGENTS_MODE", "log").lower()
+AGENTS_MIN_SCORE = int(os.getenv("AGENTS_MIN_SCORE", "0"))
+
 # التداول التلقائي (Paper Trading فقط، ما ينفذش على حساب حقيقي)
 AUTO_TRADE_ENABLED = os.getenv("AUTO_TRADE_ENABLED", "true").lower() == "true"
 AUTO_TRADE_SL_PCT = float(os.getenv("AUTO_TRADE_SL_PCT", "1.5")) / 100
@@ -288,7 +294,8 @@ def _fmt_price(v) -> str:
 
 
 def send_telegram_alert(symbol: str, signal: str, confidence: float, price: float,
-                        reasons: list, sl=None, tp=None, candle_ts=None, trend_txt=None):
+                        reasons: list, sl=None, tp=None, candle_ts=None,
+                        trend_txt=None, agents_txt=None):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     emoji = "🟢" if signal == "buy" else "🔴"
@@ -296,6 +303,7 @@ def send_telegram_alert(symbol: str, signal: str, confidence: float, price: floa
     reasons_txt = "\n".join(f"• {r}" for r in reasons) if reasons else "—"
     candle_line = f"🕒 شمعة (UTC): {candle_ts}\n" if candle_ts else ""
     trend_line = f"🧭 الترند: {trend_txt}\n" if trend_txt else ""
+    agents_line = f"🗳️ الوكلاء: {agents_txt}\n" if agents_txt else ""
     text = (
         f"{emoji} <b>إشارة {label} — {symbol}</b>\n"
         f"السعر: {_fmt_price(price)}\n"
@@ -303,6 +311,7 @@ def send_telegram_alert(symbol: str, signal: str, confidence: float, price: floa
         f"الثقة: {confidence*100:.0f}%\n"
         f"{candle_line}"
         f"{trend_line}"
+        f"{agents_line}"
         f"الأسباب:\n{reasons_txt}\n"
         f"⚠️ للمراقبة فقط — القرار والتنفيذ يدوي"
     )
@@ -325,6 +334,17 @@ def _atr(df, period: int = 14):
         return float(val) if pd.notna(val) else None
     except Exception:
         return None
+
+
+def _levels(signal: str, price: float, atr):
+    """يحسب (ستوب، هدف) على أساس ATR، وإلا بالنسبة المئوية."""
+    if atr and atr > 0:
+        if signal == "buy":
+            return price - ATR_SL_MULT * atr, price + ATR_TP_MULT * atr
+        return price + ATR_SL_MULT * atr, price - ATR_TP_MULT * atr
+    if signal == "buy":
+        return price * (1 - AUTO_TRADE_SL_PCT), price * (1 + AUTO_TRADE_TP_PCT)
+    return price * (1 + AUTO_TRADE_SL_PCT), price * (1 - AUTO_TRADE_TP_PCT)
 
 
 def _trend_info(df, atr):
@@ -396,7 +416,8 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
         candle_ts = str(df["timestamp"].iloc[-1]) if "timestamp" in df.columns else None
 
         # الترند يتحسب على الشموع الخام قبل المؤشرات
-        trend = _trend_info(df, _atr(df, ATR_PERIOD))
+        raw_df = df
+        trend = _trend_info(raw_df, _atr(raw_df, ATR_PERIOD))
         trend_txt = _trend_text(trend)
 
         df = indicators.add_all_indicators(df)
@@ -432,6 +453,29 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
             signal = "hold"
             reasons = [f"فلتر الترند: منعنا إشارة {blocked} ضد ترند {trend_txt}"]
 
+        # 🗳️ وكلاء القواعد
+        levels = (None, None)
+        agents_res = None
+        if signal in ("buy", "sell"):
+            levels = _levels(signal, price, atr)
+            if AGENTS_MODE != "off":
+                htf_df = None
+                if market == "forex":
+                    htf_df = get_klines_forex(symbol, interval="1h", limit=250)
+                agents_res = evaluate_agents(
+                    signal, raw_df, price, levels[0], trend, candle_ts, htf_df
+                )
+                logger.info(
+                    f"🗳️ الوكلاء {symbol} {signal}: {agents_res['txt']} "
+                    f"| {' ; '.join(agents_res['notes'])}"
+                )
+                if AGENTS_MODE == "on" and agents_res["score"] < AGENTS_MIN_SCORE:
+                    blocked = "شراء" if signal == "buy" else "بيع"
+                    logger.info(f"🗳️ الوكلاء منعو إشارة {blocked} {symbol} (مجموع {agents_res['score']})")
+                    signal = "hold"
+                    reasons = [f"الوكلاء منعو إشارة {blocked}: {agents_res['txt']}"]
+                    levels = (None, None)
+
         notify = False
         if signal in ("buy", "sell"):
             now = time.time()
@@ -447,23 +491,13 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
                     _last_signal[symbol] = {"signal": signal, "ts": now}
                     notify = True
 
-        sl = tp = None
-        if signal in ("buy", "sell"):
-            if atr and atr > 0:
-                if signal == "buy":
-                    sl, tp = price - ATR_SL_MULT * atr, price + ATR_TP_MULT * atr
-                else:
-                    sl, tp = price + ATR_SL_MULT * atr, price - ATR_TP_MULT * atr
-            else:
-                if signal == "buy":
-                    sl, tp = price * (1 - AUTO_TRADE_SL_PCT), price * (1 + AUTO_TRADE_TP_PCT)
-                else:
-                    sl, tp = price * (1 + AUTO_TRADE_SL_PCT), price * (1 - AUTO_TRADE_TP_PCT)
+        sl, tp = levels if signal in ("buy", "sell") else (None, None)
 
         if notify:
             send_telegram_alert(
                 symbol, signal, confidence, price, reasons,
                 sl=sl, tp=tp, candle_ts=candle_ts, trend_txt=trend_txt,
+                agents_txt=agents_res["txt"] if agents_res else None,
             )
 
         return {
@@ -473,6 +507,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
             "atr": atr, "sl": sl, "tp": tp,
             "candle_ts": candle_ts,
             "trend": trend,
+            "agents": agents_res,
         }
     except Exception as e:
         logger.error(f"❌ خطأ فـ حساب الإشارة لـ {symbol}: {e}")
@@ -531,7 +566,8 @@ def _auto_trade_loop():
         f"🤖 الفتح التلقائي (Paper) — عتبة الثقة: {CONFIDENCE_THRESHOLD} "
         f"| ATR SL x{ATR_SL_MULT} / TP x{ATR_TP_MULT} | نوافذ: {TRADE_WINDOWS} "
         f"| استراحة: {SIGNAL_COOLDOWN_SECONDS // 60} د "
-        f"| فلتر الترند: {TREND_FILTER} (EMA{TREND_FAST_EMA}/{TREND_SLOW_EMA})"
+        f"| فلتر الترند: {TREND_FILTER} (EMA{TREND_FAST_EMA}/{TREND_SLOW_EMA}) "
+        f"| وكلاء: {AGENTS_MODE} (حد أدنى {AGENTS_MIN_SCORE})"
     )
     while True:
         try:
@@ -662,5 +698,6 @@ def health():
         "interval": SIGNAL_INTERVAL,
         "cooldown_minutes": SIGNAL_COOLDOWN_SECONDS // 60,
         "trend_filter": TREND_FILTER,
+        "agents_mode": AGENTS_MODE,
         "trade_windows": TRADE_WINDOWS,
     })
