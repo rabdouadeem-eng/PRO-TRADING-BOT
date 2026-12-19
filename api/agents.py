@@ -4,10 +4,12 @@ agents.py
 وكلاء القواعد (Rule agents) لي كيأكدو إشارات البوت قبل ما تنبعث.
 كل وكيل كيرجع تصويت: +1 يدعم الإشارة | 0 محايد | -1 ضدها.
 بلا ذكاء اصطناعي ولا مفاتيح، كود مجاني وسريع.
+الوكلاء: ترند، H1، زخم، تقلب، مخاطر، Aroon، Money Flow.
 """
 
 import os
 
+import numpy as np
 import pandas as pd
 
 
@@ -24,6 +26,11 @@ def _parse_hours(spec: str):
 AGENT_MIN_SL_PCT = float(os.getenv("AGENT_MIN_SL_PCT", "0.08"))
 # ساعات UTC ضعيفة السيولة (ساعة بداية الشمعة). مثال: "22" أو "21,22"
 AGENT_BAD_HOURS_UTC = _parse_hours(os.getenv("AGENT_BAD_HOURS_UTC", "22"))
+# Aroon: المدة والمستوى (فوق/تحت 50)
+AROON_PERIOD = int(os.getenv("AROON_PERIOD", "25"))
+AROON_LEVEL = float(os.getenv("AROON_LEVEL", "50"))
+# Money Flow Index: المدة
+MFI_PERIOD = int(os.getenv("MFI_PERIOD", "14"))
 
 
 def _rsi(close, period: int = 14):
@@ -130,6 +137,65 @@ def agent_risk(price, sl):
     return 1, f"ستوب {risk_pct:.2f}%"
 
 
+def agent_aroon(signal: str, df):
+    """وكيل Aroon: Up/Down فوق أو تحت مستوى 50 (كيعتمد على الأعلى والأدنى فقط)."""
+    period = AROON_PERIOD
+    if df is None or len(df) < period + 2:
+        return 0, "لا بيانات"
+    high = df["high"].tail(period + 1).to_numpy()
+    low = df["low"].tail(period + 1).to_numpy()
+    # عدد الشموع من آخر أعلى/أدنى (آخر ظهور عند التساوي)
+    since_high = int(np.argmax(high[::-1]))
+    since_low = int(np.argmin(low[::-1]))
+    up = 100.0 * (period - since_high) / period
+    down = 100.0 * (period - since_low) / period
+    note = f"Up {up:.0f} / Down {down:.0f}"
+    bull = up > AROON_LEVEL and up > down
+    bear = down > AROON_LEVEL and down > up
+    if signal == "buy":
+        if bull:
+            return 1, f"{note} صاعد"
+        if bear:
+            return -1, f"{note} هابط"
+        return 0, note
+    if bear:
+        return 1, f"{note} هابط"
+    if bull:
+        return -1, f"{note} صاعد"
+    return 0, note
+
+
+def agent_money_flow(signal: str, df):
+    """وكيل Money Flow Index: كيحتاج حجم تداول حقيقي. إذا الحجم 0 كيمتنع (تصويت 0)."""
+    period = MFI_PERIOD
+    if df is None or len(df) < period + 2 or "volume" not in df.columns:
+        return 0, "لا حجم"
+    d = df.tail(period + 1)
+    if float(d["volume"].sum()) <= 0:
+        return 0, "لا حجم (المصدر ما كيعطيش)"
+    tp = (d["high"] + d["low"] + d["close"]) / 3
+    raw = tp * d["volume"]
+    delta = tp.diff()
+    pos = float(raw.where(delta > 0, 0.0).iloc[1:].sum())
+    neg = float(raw.where(delta < 0, 0.0).iloc[1:].sum())
+    if neg == 0:
+        mfi = 100.0 if pos > 0 else 50.0
+    else:
+        mfi = 100 - 100 / (1 + pos / neg)
+    note = f"MFI {mfi:.0f}"
+    if signal == "buy":
+        if mfi < 35:
+            return 1, f"{note} تشبع بيعي"
+        if mfi > 65:
+            return -1, f"{note} عالي"
+        return 0, note
+    if mfi > 65:
+        return 1, f"{note} تشبع شرائي"
+    if mfi < 35:
+        return -1, f"{note} واطي"
+    return 0, note
+
+
 def _safe(fn, *args):
     try:
         return fn(*args)
@@ -145,9 +211,11 @@ def evaluate_agents(signal, df, price, sl, trend, candle_ts, htf_df=None):
         ("زخم", *_safe(agent_momentum, signal, df)),
         ("تقلب", *_safe(agent_volatility, df, candle_ts)),
         ("مخاطر", *_safe(agent_risk, price, sl)),
+        ("Aroon", *_safe(agent_aroon, signal, df)),
+        ("Flow", *_safe(agent_money_flow, signal, df)),
     ]
     score = sum(v for _, v, _ in votes)
     icons = {1: "✅", 0: "➖", -1: "❌"}
     txt = " | ".join(f"{name} {icons[v]}" for name, v, _ in votes) + f" ({score:+d})"
     notes = [f"{name}: {note}" for name, _, note in votes]
-    return {"score": score, "txt": txt, "notes": notes} 
+    return {"score": score, "txt": txt, "notes": notes}
