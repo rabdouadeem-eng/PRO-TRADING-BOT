@@ -150,4 +150,4 @@ def evaluate_agents(signal, df, price, sl, trend, candle_ts, htf_df=None):
     icons = {1: "✅", 0: "➖", -1: "❌"}
     txt = " | ".join(f"{name} {icons[v]}" for name, v, _ in votes) + f" ({score:+d})"
     notes = [f"{name}: {note}" for name, _, note in votes]
-    return {"score": score, "txt": txt,
+    return {"score": score, "txt": txt, "notes": notes} 
