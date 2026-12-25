@@ -1,10 +1,4 @@
 """
-signal_server.py
-=================
-Flask API يكشف إشارات التداول (buy/sell/hold) لـ PRO-TRADING-BOT.
-نسخة الذهب فقط (XAUUSD) — الإثنين → الجمعة، وقت العمل من متغير TRADE_WINDOWS (توقيت الجزائر).
-فيها فلتر الترند (EMA50 / EMA200) ووكلاء القواعد (api/agents.py).
-"""
 
 import os
 import time
@@ -273,16 +267,23 @@ TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 _last_signal = {}
 _signal_lock = threading.Lock()
 
+# الإشارات لي ديجا تفتحات لها صفقة ورقية (باش ما تتعاودش)
+_opened_signals = set()
+
 
 def send_telegram_message(chat_id, text: str):
     if not TELEGRAM_BOT_TOKEN:
         return
     try:
-        requests.post(
+        resp = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
             data={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
             timeout=10,
         )
+        if resp.status_code != 200:
+            logger.error(
+                f"❌ تيليجرام رفض الرسالة ({resp.status_code}): {resp.text[:200]}"
+            )
     except Exception as e:
         logger.error(f"❌ فشل إرسال رسالة تيليجرام: {e}")
 
@@ -390,6 +391,7 @@ def _hold(symbol: str, reasons: list, confidence: float = 0.0, price=None) -> di
     return {
         "symbol": symbol, "signal": "hold", "confidence": round(float(confidence), 4),
         "reasons": reasons, "price": price, "atr": None, "sl": None, "tp": None,
+        "notified": False,
     }
 
 
@@ -508,6 +510,7 @@ def _compute_signal(symbol: str, market: str = "crypto", df=None) -> dict:
             "candle_ts": candle_ts,
             "trend": trend,
             "agents": agents_res,
+            "notified": notify,
         }
     except Exception as e:
         logger.error(f"❌ خطأ فـ حساب الإشارة لـ {symbol}: {e}")
@@ -588,6 +591,16 @@ def _auto_trade_loop():
                     continue
                 if sig["price"] is None or sig.get("sl") is None or sig.get("tp") is None:
                     continue
+
+                # 🔧 صفقة ورقية غير للإشارة لي انبعثات فعلا فتيليغرام، ومرة وحدة
+                if not sig.get("notified"):
+                    continue
+                signal_key = f"{symbol}:{sig.get('candle_ts')}:{sig['signal']}"
+                if signal_key in _opened_signals:
+                    continue
+                _opened_signals.add(signal_key)
+                if len(_opened_signals) > 500:
+                    _opened_signals.clear()
 
                 price = sig["price"]
                 direction = sig["signal"]
