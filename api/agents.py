@@ -1,12 +1,3 @@
-"""
-agents.py
-=========
-وكلاء القواعد (Rule agents) لي كيأكدو إشارات البوت قبل ما تنبعث.
-كل وكيل كيرجع تصويت: +1 يدعم الإشارة | 0 محايد | -1 ضدها.
-بلا ذكاء اصطناعي ولا مفاتيح، كود مجاني وسريع.
-الوكلاء: ترند، H1، زخم، تقلب، مخاطر، Aroon، Money Flow.
-"""
-
 import os
 
 import numpy as np
@@ -31,6 +22,8 @@ AROON_PERIOD = int(os.getenv("AROON_PERIOD", "25"))
 AROON_LEVEL = float(os.getenv("AROON_LEVEL", "50"))
 # Money Flow Index: المدة
 MFI_PERIOD = int(os.getenv("MFI_PERIOD", "14"))
+# أنماط الشموع: أقل حجم للشمعة (× ATR) باش النمط يتحسب
+CANDLE_MIN_RANGE_ATR = float(os.getenv("CANDLE_MIN_RANGE_ATR", "0.4"))
 
 
 def _rsi(close, period: int = 14):
@@ -196,6 +189,75 @@ def agent_money_flow(signal: str, df):
     return 0, note
 
 
+def _candle(df, i):
+    """يرجع (open, high, low, close, body, range, upper_wick, lower_wick) للشمعة i."""
+    o = float(df["open"].iloc[i])
+    h = float(df["high"].iloc[i])
+    l = float(df["low"].iloc[i])
+    c = float(df["close"].iloc[i])
+    body = abs(c - o)
+    rng = h - l
+    upper = h - max(o, c)
+    lower = min(o, c) - l
+    return o, h, l, c, body, rng, upper, lower
+
+
+def _detect_pattern(df):
+    """يكشف أنماط الشموع على آخر الشموع المسكّرة. يرجع (اسم النمط، اتجاهه) أو (None, 0)."""
+    o3, h3, l3, c3, b3, r3, up3, lo3 = _candle(df, -1)
+    o2, h2, l2, c2, b2, r2, up2, lo2 = _candle(df, -2)
+    o1, h1, l1, c1, b1, r1, up1, lo1 = _candle(df, -3)
+
+    # Morning Star / Evening Star (3 شموع)
+    mid1 = (o1 + c1) / 2
+    if r1 > 0 and r2 > 0 and r3 > 0:
+        if c1 < o1 and b1 >= 0.5 * r1 and b2 <= 0.35 * b1 and c3 > o3 and c3 > mid1:
+            return "Morning Star", 1
+        if c1 > o1 and b1 >= 0.5 * r1 and b2 <= 0.35 * b1 and c3 < o3 and c3 < mid1:
+            return "Evening Star", -1
+
+    # Engulfing (شمعتين)
+    if c2 < o2 and c3 > o3 and o3 <= c2 and c3 >= o2 and b3 > b2:
+        return "Bullish Engulfing", 1
+    if c2 > o2 and c3 < o3 and o3 >= c2 and c3 <= o2 and b3 > b2:
+        return "Bearish Engulfing", -1
+
+    # Hammer / Shooting Star (شمعة وحدة)
+    if r3 > 0 and b3 <= 0.4 * r3:
+        if lo3 >= 2 * max(b3, 1e-9) and up3 <= 0.25 * r3:
+            return "Hammer", 1
+        if up3 >= 2 * max(b3, 1e-9) and lo3 <= 0.25 * r3:
+            return "Shooting Star", -1
+
+    # Doji (حيرة، بلا اتجاه)
+    if r3 > 0 and b3 <= 0.1 * r3:
+        return "Doji", 0
+
+    return None, 0
+
+
+def agent_candles(signal: str, df):
+    """وكيل أنماط الشموع (Engulfing, Hammer, Shooting Star, Morning/Evening Star, Doji)."""
+    if df is None or len(df) < 20:
+        return 0, "لا بيانات"
+    for col in ("open", "high", "low", "close"):
+        if col not in df.columns:
+            return 0, "لا بيانات"
+    atr = _atr_series(df, 14).iloc[-1]
+    last_range = float(df["high"].iloc[-1] - df["low"].iloc[-1])
+    if pd.notna(atr) and atr > 0 and last_range < CANDLE_MIN_RANGE_ATR * float(atr):
+        return 0, "شمعة صغيرة"
+    name, direction = _detect_pattern(df)
+    if name is None:
+        return 0, "لا نمط"
+    if direction == 0:
+        return 0, name
+    supports = (signal == "buy" and direction > 0) or (signal == "sell" and direction < 0)
+    if supports:
+        return 1, f"{name} يدعم"
+    return -1, f"{name} ضد"
+
+
 def _safe(fn, *args):
     try:
         return fn(*args)
@@ -213,6 +275,7 @@ def evaluate_agents(signal, df, price, sl, trend, candle_ts, htf_df=None):
         ("مخاطر", *_safe(agent_risk, price, sl)),
         ("Aroon", *_safe(agent_aroon, signal, df)),
         ("Flow", *_safe(agent_money_flow, signal, df)),
+        ("شموع", *_safe(agent_candles, signal, df)),
     ]
     score = sum(v for _, v, _ in votes)
     icons = {1: "✅", 0: "➖", -1: "❌"}
